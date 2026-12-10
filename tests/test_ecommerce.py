@@ -219,6 +219,47 @@ def test_seed_sample_data_resets_legacy_plaintext_admin_password(client):
         assert not admin.check_password("admin")
 
 
+def test_reset_needs_emailed_link_not_just_username_and_email(client, monkeypatch):
+    register(client)
+    sent = {}
+    monkeypatch.setattr(ecommerce_app, "send_password_reset", lambda user, link: sent.update(link=link))
+
+    # The old form accepted username + email + new password directly. That must no longer work.
+    client.post("/reset_password", data={
+        "username": "buyer", "email": "buyer@example.com",
+        "new_password": "hijacked1", "confirm_password": "hijacked1",
+    })
+    with app.app_context():
+        user = User.query.filter_by(username="buyer").one()
+        assert not user.check_password("hijacked1")
+    assert "link" in sent  # a link was "emailed" instead
+
+    path = sent["link"].replace("http://localhost", "")
+    client.post(path, data={"new_password": "newsecret1", "confirm_password": "newsecret1"})
+    with app.app_context():
+        assert User.query.filter_by(username="buyer").one().check_password("newsecret1")
+
+    # The same link can't be used twice.
+    response = client.post(path, data={"new_password": "again123", "confirm_password": "again123"})
+    assert response.status_code == 302
+    with app.app_context():
+        assert not User.query.filter_by(username="buyer").one().check_password("again123")
+
+
+def test_reset_request_does_not_reveal_whether_an_account_exists(client):
+    register(client)
+    known = client.post("/reset_password", data={"email": "buyer@example.com"}, follow_redirects=True)
+    unknown = client.post("/reset_password", data={"email": "nobody@example.com"}, follow_redirects=True)
+    message = "If an account with that email exists"
+    assert message in known.get_data(as_text=True)
+    assert message in unknown.get_data(as_text=True)
+
+
+def test_forged_reset_token_is_rejected(client):
+    response = client.get("/reset_password/not-a-real-token", follow_redirects=True)
+    assert "invalid or has expired" in response.get_data(as_text=True)
+
+
 def test_post_without_csrf_token_is_rejected(client):
     app.config["WTF_CSRF_ENABLED"] = True
     try:
@@ -227,3 +268,12 @@ def test_post_without_csrf_token_is_rejected(client):
     finally:
         app.config["WTF_CSRF_ENABLED"] = False
 
+
+def test_login_next_parameter_cannot_redirect_off_site(client):
+    register(client)
+    response = client.post(
+        "/login?next=https://evil.example/phish",
+        data={"username": "buyer", "password": "secret123"},
+    )
+    assert response.status_code == 302
+    assert "evil.example" not in response.headers["Location"]

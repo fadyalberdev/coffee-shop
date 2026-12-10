@@ -289,7 +289,10 @@ def login():
                 user.set_password(password)
                 db.session.commit()
             login_user(user, remember=False)  # Never remember sessions
-            next_page = request.args.get('next')
+            next_page = request.args.get('next', '')
+            # Only follow local paths, so ?next=https://evil.example can't bounce users off-site.
+            if not next_page.startswith('/') or next_page.startswith('//'):
+                next_page = None
             return redirect(next_page or url_for('home'))
         else:
             flash_message('Invalid username or password')
@@ -593,34 +596,74 @@ def api_orders():
         for order in orders
     ])
 
+# ── Password reset ────────────────────────────────────────────────────────────
+# A reset needs a signed, time-limited link sent to the account's email. The token
+# includes part of the current password hash, so it stops working once used.
+RESET_TOKEN_MAX_AGE = 30 * 60  # seconds
+
+
+def _reset_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+    return URLSafeTimedSerializer(app.config['SECRET_KEY'], salt='password-reset')
+
+
+def make_reset_token(user):
+    return _reset_serializer().dumps({'uid': user.id, 'ph': user.password[-16:]})
+
+
+def user_from_reset_token(token):
+    from itsdangerous import BadSignature
+    try:
+        data = _reset_serializer().loads(token, max_age=RESET_TOKEN_MAX_AGE)
+    except BadSignature:  # also covers expired tokens
+        return None
+    user = db.session.get(User, data.get('uid'))
+    if not user or user.password[-16:] != data.get('ph'):
+        return None
+    return user
+
+
+def send_password_reset(user, link):
+    """Email stub: this demo has no mail server, so the link is logged instead.
+    Swap this for a real email provider in production."""
+    app.logger.warning("Password reset link for %s: %s", user.email, link)
+
+
 @app.route('/reset_password', methods=['GET', 'POST'])
 def reset_password():
     if request.method == 'POST':
-        username = request.form.get('username', '').strip()
         email = request.form.get('email', '').strip()
+        user = User.query.filter_by(email=email).first() if email else None
+        if user:
+            link = url_for('reset_password_confirm', token=make_reset_token(user), _external=True)
+            send_password_reset(user, link)
+        # Same message either way, so the form can't be used to find out who has an account.
+        flash_message('If an account with that email exists, a reset link has been sent.')
+        return redirect(url_for('login'))
+    return render_template('reset_password.html', token=None)
+
+
+@app.route('/reset_password/<token>', methods=['GET', 'POST'])
+def reset_password_confirm(token):
+    user = user_from_reset_token(token)
+    if not user:
+        flash_message('This reset link is invalid or has expired.', 'danger')
+        return redirect(url_for('reset_password'))
+
+    if request.method == 'POST':
         new_password = request.form.get('new_password', '')
         confirm_password = request.form.get('confirm_password', '')
-
-        if not all([username, email, new_password, confirm_password]):
-            flash_message('Please fill in all fields')
-            return redirect(url_for('reset_password'))
         if new_password != confirm_password:
             flash_message('Passwords do not match')
-            return redirect(url_for('reset_password'))
+            return redirect(url_for('reset_password_confirm', token=token))
         if len(new_password) < 6:
             flash_message('Password must be at least 6 characters')
-            return redirect(url_for('reset_password'))
-
-        user = User.query.filter_by(username=username, email=email).first()
-        if not user:
-            flash_message('No account found with that username and email')
-            return redirect(url_for('reset_password'))
-
+            return redirect(url_for('reset_password_confirm', token=token))
         user.set_password(new_password)
         db.session.commit()
         flash_message('Password reset successful! Please log in.')
         return redirect(url_for('login'))
-    return render_template('reset_password.html')
+    return render_template('reset_password.html', token=token)
 
 @app.route('/edit_product/<int:product_id>', methods=['POST'])
 @login_required
