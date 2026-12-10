@@ -61,6 +61,7 @@
                                     {% if not user.is_admin %}
                                     <form action="{{ url_for('delete_user', user_id=user.id) }}" method="POST"
                                           onsubmit="return confirm('Delete user {{ user.username }}? Their orders will be kept.');">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-danger btn-sm">
                                             <i class="fas fa-trash me-1"></i> Delete User
                                         </button>
@@ -229,6 +230,7 @@
                                 <form action="{{ url_for('delete_product', product_id=product.id) }}"
                                       method="POST" class="d-inline"
                                       onsubmit="return confirm('Are you sure you want to delete {{ product.name }}?');">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                     <button type="submit" class="btn btn-danger btn-sm">
                                         <i class="fas fa-trash"></i>
                                     </button>
@@ -251,6 +253,7 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <form id="editProductForm" method="POST" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <div class="modal-body">
                         <div class="mb-3">
                             <label class="form-label">Product Name</label>
@@ -295,6 +298,7 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <form action="{{ url_for('add_product') }}" method="POST" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <div class="modal-body">
                         <div class="mb-3">
                             <label for="name" class="form-label">Product Name</label>

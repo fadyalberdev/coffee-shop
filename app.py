@@ -16,10 +16,16 @@ app = Flask(__name__)
 # Secret key used for:
 # 1. Session Security: Protects user session data from tampering
 # 2. Flash Messages: Enables temporary message encryption between page loads
-# 3. CSRF Protection: Prevents cross-site request forgery attacks on forms
+# 3. CSRF Protection: signs the per-session CSRF tokens (see CSRFProtect below)
 # 4. Cookie Security: Signs cookies to prevent client-side manipulation
-app.config['SECRET_KEY'] = 'dev-key-12345'
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(basedir, 'instance', 'coffee_shop.db')
+# Read from the environment so the real key never lives in the repo. Without one,
+# a random key is generated: fine for local development, but sessions reset on restart.
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY') or os.urandom(32).hex()
+# DATABASE_URL lets tests (and deployments) use a different database than the local file.
+os.makedirs(os.path.join(basedir, 'instance'), exist_ok=True)
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
+    'DATABASE_URL', 'sqlite:///' + os.path.join(basedir, 'instance', 'coffee_shop.db')
+)
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False #ay 7aga btzed bt2l f db mby3osh y3ml reload 3shan tt8ir hya auto btt8ir
 app.config['SESSION_PERMANENT'] = False  # Never use permanent sessions
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=1)  # Short session lifetime
@@ -34,19 +40,17 @@ def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 db = SQLAlchemy(app)
+# Every POST form and fetch() call must send the session's CSRF token.
+from flask_wtf.csrf import CSRFProtect
+csrf = CSRFProtect(app)
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
 
-# Clear sessions on each request
 @app.before_request
 def clear_session():
-    if not request.endpoint:
-        return
-    # Clear any existing session
-    if not current_user.is_authenticated:
-        session.clear()
-    # Ensure sessions are never permanent
+    # Sessions end when the browser closes. (Anonymous sessions are kept: clearing
+    # them on every request threw away flash messages and CSRF tokens.)
     session.permanent = False
 
 # Database Models
@@ -138,16 +142,27 @@ def ensure_schema_updates():
         ))
         db.session.commit()
 
+def _initial_admin_password():
+    """Use ADMIN_PASSWORD if set; otherwise generate one and print it once."""
+    password = os.getenv('ADMIN_PASSWORD')
+    if password:
+        return password
+    import secrets
+    password = secrets.token_urlsafe(12)
+    print(f"Created admin user 'admin' with password: {password}  (set ADMIN_PASSWORD to choose your own)")
+    return password
+
+
 def seed_sample_data():
     admin = User.query.filter_by(username='admin').first()
     if not admin:
         admin = User(username='admin', email='admin@cozycoffee.com', is_admin=True)
-        admin.set_password('admin123')
+        admin.set_password(_initial_admin_password())
         db.session.add(admin)
     else:
         admin.is_admin = True
         if admin.password and not admin.password.startswith(('pbkdf2:', 'scrypt:')):
-            admin.set_password('admin123')
+            admin.set_password(_initial_admin_password())
 
     sample_products = [
         {
@@ -255,8 +270,8 @@ def register():
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
-    # Clear session when accessing login page
-    if request.method == 'GET':
+    # Opening the login page signs out whoever is signed in.
+    if request.method == 'GET' and current_user.is_authenticated:
         logout_user()
         session.clear()
         
@@ -274,7 +289,10 @@ def login():
                 user.set_password(password)
                 db.session.commit()
             login_user(user, remember=False)  # Never remember sessions
-            next_page = request.args.get('next')
+            next_page = request.args.get('next', '')
+            # Only follow local paths, so ?next=https://evil.example can't bounce users off-site.
+            if not next_page.startswith('/') or next_page.startswith('//'):
+                next_page = None
             return redirect(next_page or url_for('home'))
         else:
             flash_message('Invalid username or password')
@@ -578,34 +596,74 @@ def api_orders():
         for order in orders
     ])
 
+# ── Password reset ────────────────────────────────────────────────────────────
+# A reset needs a signed, time-limited link sent to the account's email. The token
+# includes part of the current password hash, so it stops working once used.
+RESET_TOKEN_MAX_AGE = 30 * 60  # seconds
+
+
+def _reset_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+    return URLSafeTimedSerializer(app.config['SECRET_KEY'], salt='password-reset')
+
+
+def make_reset_token(user):
+    return _reset_serializer().dumps({'uid': user.id, 'ph': user.password[-16:]})
+
+
+def user_from_reset_token(token):
+    from itsdangerous import BadSignature
+    try:
+        data = _reset_serializer().loads(token, max_age=RESET_TOKEN_MAX_AGE)
+    except BadSignature:  # also covers expired tokens
+        return None
+    user = db.session.get(User, data.get('uid'))
+    if not user or user.password[-16:] != data.get('ph'):
+        return None
+    return user
+
+
+def send_password_reset(user, link):
+    """Email stub: this demo has no mail server, so the link is logged instead.
+    Swap this for a real email provider in production."""
+    app.logger.warning("Password reset link for %s: %s", user.email, link)
+
+
 @app.route('/reset_password', methods=['GET', 'POST'])
 def reset_password():
     if request.method == 'POST':
-        username = request.form.get('username', '').strip()
         email = request.form.get('email', '').strip()
+        user = User.query.filter_by(email=email).first() if email else None
+        if user:
+            link = url_for('reset_password_confirm', token=make_reset_token(user), _external=True)
+            send_password_reset(user, link)
+        # Same message either way, so the form can't be used to find out who has an account.
+        flash_message('If an account with that email exists, a reset link has been sent.')
+        return redirect(url_for('login'))
+    return render_template('reset_password.html', token=None)
+
+
+@app.route('/reset_password/<token>', methods=['GET', 'POST'])
+def reset_password_confirm(token):
+    user = user_from_reset_token(token)
+    if not user:
+        flash_message('This reset link is invalid or has expired.', 'danger')
+        return redirect(url_for('reset_password'))
+
+    if request.method == 'POST':
         new_password = request.form.get('new_password', '')
         confirm_password = request.form.get('confirm_password', '')
-
-        if not all([username, email, new_password, confirm_password]):
-            flash_message('Please fill in all fields')
-            return redirect(url_for('reset_password'))
         if new_password != confirm_password:
             flash_message('Passwords do not match')
-            return redirect(url_for('reset_password'))
+            return redirect(url_for('reset_password_confirm', token=token))
         if len(new_password) < 6:
             flash_message('Password must be at least 6 characters')
-            return redirect(url_for('reset_password'))
-
-        user = User.query.filter_by(username=username, email=email).first()
-        if not user:
-            flash_message('No account found with that username and email')
-            return redirect(url_for('reset_password'))
-
+            return redirect(url_for('reset_password_confirm', token=token))
         user.set_password(new_password)
         db.session.commit()
         flash_message('Password reset successful! Please log in.')
         return redirect(url_for('login'))
-    return render_template('reset_password.html')
+    return render_template('reset_password.html', token=token)
 
 @app.route('/edit_product/<int:product_id>', methods=['POST'])
 @login_required

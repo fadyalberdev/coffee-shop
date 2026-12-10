@@ -1,27 +1,16 @@
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-import shutil
-import tempfile
-
 import pytest
 
 import app as ecommerce_app
-from app import app, basedir, db, User, Product, CartItem, Order, cancel_expired_pending_orders, seed_sample_data
+from app import app, db, User, Product, CartItem, Order, cancel_expired_pending_orders, seed_sample_data
 
 
 @pytest.fixture()
-def client():
-    real_db_path = Path(basedir) / "instance" / "coffee_shop.db"
-    backup_path = None
-    if real_db_path.exists():
-        backup_file = tempfile.NamedTemporaryFile(delete=False)
-        backup_file.close()
-        backup_path = Path(backup_file.name)
-        shutil.copy2(real_db_path, backup_path)
-
+def client(monkeypatch):
+    # conftest.py points DATABASE_URL at an in-memory database, so tests never touch instance/coffee_shop.db.
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-admin-password")
     app.config.update(
         TESTING=True,
-        SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
         WTF_CSRF_ENABLED=False,
     )
     with app.app_context():
@@ -46,11 +35,6 @@ def client():
         yield app.test_client()
         db.session.remove()
         db.drop_all()
-
-    if backup_path and backup_path.exists():
-        real_db_path.parent.mkdir(exist_ok=True)
-        shutil.copy2(backup_path, real_db_path)
-        backup_path.unlink()
 
 
 def register(client, username="buyer", email="buyer@example.com", password="secret123"):
@@ -210,7 +194,7 @@ def test_seed_sample_data_creates_admin_and_catalog(client):
 
         admin = User.query.filter_by(username="admin").one()
         assert admin.is_admin
-        assert admin.check_password("admin123")
+        assert admin.check_password("test-admin-password")
         assert Product.query.filter_by(category="drink").count() >= 1
         assert Product.query.filter_by(category="food").count() >= 1
 
@@ -231,5 +215,65 @@ def test_seed_sample_data_resets_legacy_plaintext_admin_password(client):
 
         admin = User.query.filter_by(username="admin").one()
         assert admin.is_admin
-        assert admin.check_password("admin123")
+        assert admin.check_password("test-admin-password")
         assert not admin.check_password("admin")
+
+
+def test_reset_needs_emailed_link_not_just_username_and_email(client, monkeypatch):
+    register(client)
+    sent = {}
+    monkeypatch.setattr(ecommerce_app, "send_password_reset", lambda user, link: sent.update(link=link))
+
+    # The old form accepted username + email + new password directly. That must no longer work.
+    client.post("/reset_password", data={
+        "username": "buyer", "email": "buyer@example.com",
+        "new_password": "hijacked1", "confirm_password": "hijacked1",
+    })
+    with app.app_context():
+        user = User.query.filter_by(username="buyer").one()
+        assert not user.check_password("hijacked1")
+    assert "link" in sent  # a link was "emailed" instead
+
+    path = sent["link"].replace("http://localhost", "")
+    client.post(path, data={"new_password": "newsecret1", "confirm_password": "newsecret1"})
+    with app.app_context():
+        assert User.query.filter_by(username="buyer").one().check_password("newsecret1")
+
+    # The same link can't be used twice.
+    response = client.post(path, data={"new_password": "again123", "confirm_password": "again123"})
+    assert response.status_code == 302
+    with app.app_context():
+        assert not User.query.filter_by(username="buyer").one().check_password("again123")
+
+
+def test_reset_request_does_not_reveal_whether_an_account_exists(client):
+    register(client)
+    known = client.post("/reset_password", data={"email": "buyer@example.com"}, follow_redirects=True)
+    unknown = client.post("/reset_password", data={"email": "nobody@example.com"}, follow_redirects=True)
+    message = "If an account with that email exists"
+    assert message in known.get_data(as_text=True)
+    assert message in unknown.get_data(as_text=True)
+
+
+def test_forged_reset_token_is_rejected(client):
+    response = client.get("/reset_password/not-a-real-token", follow_redirects=True)
+    assert "invalid or has expired" in response.get_data(as_text=True)
+
+
+def test_post_without_csrf_token_is_rejected(client):
+    app.config["WTF_CSRF_ENABLED"] = True
+    try:
+        response = client.post("/login", data={"username": "buyer", "password": "secret123"})
+        assert response.status_code == 400
+    finally:
+        app.config["WTF_CSRF_ENABLED"] = False
+
+
+def test_login_next_parameter_cannot_redirect_off_site(client):
+    register(client)
+    response = client.post(
+        "/login?next=https://evil.example/phish",
+        data={"username": "buyer", "password": "secret123"},
+    )
+    assert response.status_code == 302
+    assert "evil.example" not in response.headers["Location"]
