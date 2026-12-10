@@ -18,8 +18,14 @@ app = Flask(__name__)
 # 2. Flash Messages: Enables temporary message encryption between page loads
 # 3. CSRF Protection: Prevents cross-site request forgery attacks on forms
 # 4. Cookie Security: Signs cookies to prevent client-side manipulation
-app.config['SECRET_KEY'] = 'dev-key-12345'
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(basedir, 'instance', 'coffee_shop.db')
+# Read from the environment so the real key never lives in the repo. Without one,
+# a random key is generated: fine for local development, but sessions reset on restart.
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY') or os.urandom(32).hex()
+# DATABASE_URL lets tests (and deployments) use a different database than the local file.
+os.makedirs(os.path.join(basedir, 'instance'), exist_ok=True)
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
+    'DATABASE_URL', 'sqlite:///' + os.path.join(basedir, 'instance', 'coffee_shop.db')
+)
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False #ay 7aga btzed bt2l f db mby3osh y3ml reload 3shan tt8ir hya auto btt8ir
 app.config['SESSION_PERMANENT'] = False  # Never use permanent sessions
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=1)  # Short session lifetime
@@ -138,16 +144,27 @@ def ensure_schema_updates():
         ))
         db.session.commit()
 
+def _initial_admin_password():
+    """Use ADMIN_PASSWORD if set; otherwise generate one and print it once."""
+    password = os.getenv('ADMIN_PASSWORD')
+    if password:
+        return password
+    import secrets
+    password = secrets.token_urlsafe(12)
+    print(f"Created admin user 'admin' with password: {password}  (set ADMIN_PASSWORD to choose your own)")
+    return password
+
+
 def seed_sample_data():
     admin = User.query.filter_by(username='admin').first()
     if not admin:
         admin = User(username='admin', email='admin@cozycoffee.com', is_admin=True)
-        admin.set_password('admin123')
+        admin.set_password(_initial_admin_password())
         db.session.add(admin)
     else:
         admin.is_admin = True
         if admin.password and not admin.password.startswith(('pbkdf2:', 'scrypt:')):
-            admin.set_password('admin123')
+            admin.set_password(_initial_admin_password())
 
     sample_products = [
         {

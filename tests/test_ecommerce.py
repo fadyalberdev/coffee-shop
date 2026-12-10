@@ -1,27 +1,16 @@
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-import shutil
-import tempfile
-
 import pytest
 
 import app as ecommerce_app
-from app import app, basedir, db, User, Product, CartItem, Order, cancel_expired_pending_orders, seed_sample_data
+from app import app, db, User, Product, CartItem, Order, cancel_expired_pending_orders, seed_sample_data
 
 
 @pytest.fixture()
-def client():
-    real_db_path = Path(basedir) / "instance" / "coffee_shop.db"
-    backup_path = None
-    if real_db_path.exists():
-        backup_file = tempfile.NamedTemporaryFile(delete=False)
-        backup_file.close()
-        backup_path = Path(backup_file.name)
-        shutil.copy2(real_db_path, backup_path)
-
+def client(monkeypatch):
+    # conftest.py points DATABASE_URL at an in-memory database, so tests never touch instance/coffee_shop.db.
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-admin-password")
     app.config.update(
         TESTING=True,
-        SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
         WTF_CSRF_ENABLED=False,
     )
     with app.app_context():
@@ -46,11 +35,6 @@ def client():
         yield app.test_client()
         db.session.remove()
         db.drop_all()
-
-    if backup_path and backup_path.exists():
-        real_db_path.parent.mkdir(exist_ok=True)
-        shutil.copy2(backup_path, real_db_path)
-        backup_path.unlink()
 
 
 def register(client, username="buyer", email="buyer@example.com", password="secret123"):
@@ -210,7 +194,7 @@ def test_seed_sample_data_creates_admin_and_catalog(client):
 
         admin = User.query.filter_by(username="admin").one()
         assert admin.is_admin
-        assert admin.check_password("admin123")
+        assert admin.check_password("test-admin-password")
         assert Product.query.filter_by(category="drink").count() >= 1
         assert Product.query.filter_by(category="food").count() >= 1
 
@@ -231,5 +215,5 @@ def test_seed_sample_data_resets_legacy_plaintext_admin_password(client):
 
         admin = User.query.filter_by(username="admin").one()
         assert admin.is_admin
-        assert admin.check_password("admin123")
+        assert admin.check_password("test-admin-password")
         assert not admin.check_password("admin")
