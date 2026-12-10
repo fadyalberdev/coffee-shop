@@ -115,6 +115,7 @@
         url: `/update_cart/${itemId}`,
         method: "POST",
         contentType: "application/json",
+        headers: { "X-CSRFToken": $('meta[name="csrf-token"]').attr("content") },
         data: JSON.stringify({ quantity: quantity }),
         success: function () {
           location.reload();

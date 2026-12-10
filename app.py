@@ -16,7 +16,7 @@ app = Flask(__name__)
 # Secret key used for:
 # 1. Session Security: Protects user session data from tampering
 # 2. Flash Messages: Enables temporary message encryption between page loads
-# 3. CSRF Protection: Prevents cross-site request forgery attacks on forms
+# 3. CSRF Protection: signs the per-session CSRF tokens (see CSRFProtect below)
 # 4. Cookie Security: Signs cookies to prevent client-side manipulation
 # Read from the environment so the real key never lives in the repo. Without one,
 # a random key is generated: fine for local development, but sessions reset on restart.
@@ -40,19 +40,17 @@ def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 db = SQLAlchemy(app)
+# Every POST form and fetch() call must send the session's CSRF token.
+from flask_wtf.csrf import CSRFProtect
+csrf = CSRFProtect(app)
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
 
-# Clear sessions on each request
 @app.before_request
 def clear_session():
-    if not request.endpoint:
-        return
-    # Clear any existing session
-    if not current_user.is_authenticated:
-        session.clear()
-    # Ensure sessions are never permanent
+    # Sessions end when the browser closes. (Anonymous sessions are kept: clearing
+    # them on every request threw away flash messages and CSRF tokens.)
     session.permanent = False
 
 # Database Models
@@ -272,8 +270,8 @@ def register():
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
-    # Clear session when accessing login page
-    if request.method == 'GET':
+    # Opening the login page signs out whoever is signed in.
+    if request.method == 'GET' and current_user.is_authenticated:
         logout_user()
         session.clear()
         

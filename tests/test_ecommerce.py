@@ -217,3 +217,13 @@ def test_seed_sample_data_resets_legacy_plaintext_admin_password(client):
         assert admin.is_admin
         assert admin.check_password("test-admin-password")
         assert not admin.check_password("admin")
+
+
+def test_post_without_csrf_token_is_rejected(client):
+    app.config["WTF_CSRF_ENABLED"] = True
+    try:
+        response = client.post("/login", data={"username": "buyer", "password": "secret123"})
+        assert response.status_code == 400
+    finally:
+        app.config["WTF_CSRF_ENABLED"] = False
+
